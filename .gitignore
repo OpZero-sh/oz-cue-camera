@@ -1,0 +1,15 @@
+.DS_Store
+DerivedData/
+build*/
+module-cache/
+xcuserdata/
+*.xcuserstate
+*.xcarchive
+*.ipa
+*.mobileprovision
+*.p12
+*.pem
+*.p8
+.env*
+*.bak
+ExportOptions.plist
