@@ -21,11 +21,34 @@ private struct CueMovie: Transferable {
     }
 }
 
+private enum CameraLens: String, Hashable, CaseIterable, Identifiable, Sendable {
+    case scene = "Scene"
+    case ultraWide = "Ultra wide"
+    case telephoto = "Telephoto"
+    case selfie = "Selfie"
+    var id: String { rawValue }
+}
+
+private struct LensStatus: @unchecked Sendable {
+    var options: [CameraLens] = [.scene]
+    var selected: CameraLens = .scene
+    var available = true
+    var flash = false
+    var exposureValues: [Float] = [0]
+    var exposure: Float = 0
+    var mirrorsPreview = false
+    var device: AVCaptureDevice?
+}
+
 private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "sh.opzero.duocue.capture")
     private let output = AVCapturePhotoOutput()
     private var cameraDevice: AVCaptureDevice?
+    private var directionMap: AVCaptureDeviceDirectionMap?
+    private var selectedLens: CameraLens = .scene
+    private var lensSink: (@Sendable (LensStatus) -> Void)?
+    private var directionAvailable = true
     private let metadata = AVCaptureMetadataOutput()
     private var trackedFace: Int?
     private var faces: [AVMetadataFaceObject] = []
@@ -78,6 +101,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
                     self.configured = true
                 }
                 if !self.session.isRunning { self.session.startRunning() }
+                self.applyLens()
                 continuation.resume(returning: self.session.isRunning)
             }
         }
@@ -85,6 +109,143 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
 
     func stop() {
         queue.async { if self.session.isRunning { self.session.stopRunning() } }
+    }
+
+    func setLensSink(_ sink: @escaping @Sendable (LensStatus) -> Void) {
+        queue.async {
+            self.lensSink = sink
+            self.sendLensStatus()
+        }
+    }
+
+    // AVKit's map describes direction relative to the actual preview view,
+    // not the hardware's fixed front/back position. All session operations
+    // remain serialized on the capture queue.
+    func updateDirections(_ map: AVCaptureDeviceDirectionMap) {
+        queue.async {
+            self.directionMap = map
+            self.applyLens()
+        }
+    }
+
+    func chooseLens(_ lens: CameraLens) {
+        queue.async {
+            self.selectedLens = lens
+            self.applyLens()
+        }
+    }
+
+    private func lensOptions(in map: AVCaptureDeviceDirectionMap) -> [CameraLens] {
+        let away = map.backwardFacingDeviceDescriptors
+        var options: [CameraLens] = []
+        if !away.isEmpty { options.append(.scene) }
+        if away.contains(where: { $0.deviceType == .builtInUltraWideCamera }) { options.append(.ultraWide) }
+        if away.contains(where: { $0.deviceType == .builtInTelephotoCamera }) { options.append(.telephoto) }
+        if !map.forwardFacingDeviceDescriptors.isEmpty { options.append(.selfie) }
+        return options
+    }
+
+    private func target(for choice: CameraLens, in map: AVCaptureDeviceDirectionMap) -> AVCaptureDeviceDescriptor? {
+        let away = map.backwardFacingDeviceDescriptors
+        switch choice {
+        case .scene:
+            return away.first(where: { $0.deviceType == .builtInWideAngleCamera }) ?? away.first
+        case .ultraWide:
+            return away.first(where: { $0.deviceType == .builtInUltraWideCamera })
+        case .telephoto:
+            return away.first(where: { $0.deviceType == .builtInTelephotoCamera })
+        case .selfie:
+            let toward = map.forwardFacingDeviceDescriptors
+            return toward.first(where: { $0.position == .front }) ?? toward.first
+        }
+    }
+
+    private func applyLens() {
+        // A fold or picker change during still capture must not replace the
+        // input until the current photo's data is delivered.
+        guard configured, completion == nil, let map = directionMap else { sendLensStatus(); return }
+        let options = lensOptions(in: map)
+        if !options.contains(selectedLens), selectedLens != .selfie, options.contains(.scene) {
+            selectedLens = .scene
+        }
+        guard let descriptor = target(for: selectedLens, in: map),
+              let replacement = AVCaptureDevice(uniqueID: descriptor.uniqueID) else {
+            directionAvailable = false
+            sendLensStatus()
+            return
+        }
+        if replacement.uniqueID == cameraDevice?.uniqueID {
+            directionAvailable = true
+            sendLensStatus()
+            return
+        }
+        guard let newInput = try? AVCaptureDeviceInput(device: replacement),
+              let oldInput = session.inputs.compactMap({ $0 as? AVCaptureDeviceInput })
+                .first(where: { $0.device.hasMediaType(.video) }) else {
+            directionAvailable = false
+            sendLensStatus()
+            return
+        }
+        directionAvailable = false
+        sendLensStatus()
+        session.beginConfiguration()
+        session.removeInput(oldInput)
+        guard session.canAddInput(newInput) else {
+            if session.canAddInput(oldInput) { session.addInput(oldInput) }
+            session.commitConfiguration()
+            sendLensStatus()
+            return
+        }
+        session.addInput(newInput)
+        cameraDevice = replacement
+        if let dimensions = replacement.activeFormat.supportedMaxPhotoDimensions.max(by: {
+            Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
+        }) {
+            output.maxPhotoDimensions = dimensions
+        }
+        if metadata.availableMetadataObjectTypes.contains(.face) { metadata.metadataObjectTypes = [.face] }
+        else { metadata.metadataObjectTypes = [] }
+        if (try? replacement.lockForConfiguration()) != nil {
+            if replacement.isFocusModeSupported(.continuousAutoFocus) { replacement.focusMode = .continuousAutoFocus }
+            if replacement.isExposureModeSupported(.continuousAutoExposure) { replacement.exposureMode = .continuousAutoExposure }
+            replacement.isSubjectAreaChangeMonitoringEnabled = true
+            replacement.unlockForConfiguration()
+        }
+        session.commitConfiguration()
+        trackedFace = nil
+        faces = []
+        faceSink?([], nil)
+        directionAvailable = true
+        sendLensStatus()
+    }
+
+    private func sendLensStatus() {
+        let options = directionMap.map(lensOptions(in:)) ?? [.scene]
+        let device = cameraDevice
+        let biasChoices: [Float] = [-2, -1, 0, 1, 2]
+        let bias = device?.exposureTargetBias ?? 0
+        let supported = device.map { device in biasChoices.filter {
+            $0 >= device.minExposureTargetBias && $0 <= device.maxExposureTargetBias
+        }} ?? [0]
+        let closest = supported.min(by: { abs($0 - bias) < abs($1 - bias) }) ?? 0
+        let mirrored = directionMap?.forwardFacingDeviceDescriptors.contains(where: {
+            $0.uniqueID == device?.uniqueID
+        }) ?? (device?.position == .front)
+        lensSink?(LensStatus(options: options, selected: selectedLens, available: directionAvailable,
+                            flash: output.supportedFlashModes.contains(.on), exposureValues: supported,
+                            exposure: closest, mirrorsPreview: mirrored, device: device))
+    }
+
+    func setExposure(_ bias: Float) {
+        guard bias.isFinite else { return }
+        queue.async {
+            guard self.completion == nil, let device = self.cameraDevice,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            let value = min(device.maxExposureTargetBias, max(device.minExposureTargetBias, bias))
+            device.setExposureTargetBias(value, completionHandler: nil)
+            device.unlockForConfiguration()
+            self.sendLensStatus()
+        }
     }
 
     func flashSupported() async -> Bool {
@@ -153,7 +314,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
 
     func capture(rotation: CGFloat, aspect: CGFloat, flash: AVCaptureDevice.FlashMode, complete: @escaping @Sendable (String, SendablePhoto?) -> Void) {
         queue.async {
-            guard self.session.isRunning, self.completion == nil else {
+            guard self.session.isRunning, self.directionAvailable, self.completion == nil else {
                 complete("Camera isn’t ready.", nil)
                 return
             }
@@ -200,6 +361,8 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         queue.async {
             guard let complete = self.completion else { return }
             self.completion = nil
+            // Apply a deferred posture or lens change only after this still.
+            self.applyLens()
             guard let data, let framed = Self.crop(data, to: self.frameAspect) else {
                 complete("Couldn’t process the photo.", nil)
                 return
@@ -227,6 +390,40 @@ private final class PreviewView: UIView {
     var zoom: ((CGFloat) -> Void)?
     private var frameLayers: [CAShapeLayer] = []
     private var visibleFaces: [(Int, CGRect)] = []
+    private var directionCoordinator: AVCaptureDeviceDirectionCoordinator?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservations: [NSKeyValueObservation] = []
+    private var observedDeviceID: String?
+    private var mirror = false
+    private var directionAvailable = true
+
+    func observeDirections(camera: Camera) {
+        directionCoordinator = AVCaptureDeviceDirectionCoordinator(view: self, deviceTypes: [
+            .builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTelephotoCamera,
+            .builtInInnerUltraWideCamera, .builtInOuterUltraWideCamera
+        ]) { directions in
+            camera.updateDirections(directions)
+        }
+    }
+
+    func updateLens(_ status: LensStatus) {
+        mirror = status.mirrorsPreview
+        directionAvailable = status.available
+        if let device = status.device, device.uniqueID != observedDeviceID {
+            observedDeviceID = device.uniqueID
+            let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: video)
+            rotationCoordinator = coordinator
+            rotationObservations = [
+                coordinator.observe(\.videoRotationAngleForHorizonLevelPreview) { [weak self] _, _ in
+                    Task { @MainActor in self?.setNeedsLayout() }
+                },
+                coordinator.observe(\.videoRotationAngleForHorizonLevelCapture) { [weak self] _, _ in
+                    Task { @MainActor in self?.setNeedsLayout() }
+                }
+            ]
+        }
+        setNeedsLayout()
+    }
 
     func showFaces(_ faces: [AVMetadataFaceObject], selected: Int?) {
         CATransaction.begin()
@@ -271,15 +468,22 @@ private final class PreviewView: UIView {
         case .portraitUpsideDown: angle = 270
         default: angle = 90
         }
-        if let connection = video.connection, connection.isVideoRotationAngleSupported(angle) {
-            connection.videoRotationAngle = angle
+        let previewAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelPreview ?? angle
+        let captureAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? angle
+        if let connection = video.connection {
+            if connection.isVideoRotationAngleSupported(previewAngle) { connection.videoRotationAngle = previewAngle }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = mirror
+            }
         }
-        if bounds.height > 0 { framingChanged?(angle, bounds.width / bounds.height) }
+        if bounds.height > 0, directionAvailable { framingChanged?(captureAngle, bounds.width / bounds.height) }
     }
 }
 private struct Preview: UIViewRepresentable {
     let camera: Camera
     let framingChanged: (CGFloat, CGFloat) -> Void
+    let lensChanged: (LensStatus) -> Void
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.video.videoGravity = .resizeAspectFill
@@ -287,6 +491,14 @@ private struct Preview: UIViewRepresentable {
         view.framingChanged = framingChanged
         view.focus = { camera.focus(at: $0, faceID: $1) }
         view.zoom = { camera.zoom(by: $0) }
+        let report = lensChanged
+        camera.setLensSink { [weak view] status in
+            Task { @MainActor in
+                view?.updateLens(status)
+                report(status)
+            }
+        }
+        view.observeDirections(camera: camera)
         camera.setFaceSink { [weak view] faces, selected in
             Task { @MainActor in view?.showFaces(faces, selected: selected) }
         }
@@ -370,15 +582,38 @@ private struct CameraScreen: View {
     @State private var lastShot: UIImage?
     @State private var showLastShot = false
     @State private var shotSequence = 0
+    @State private var lensStatus = LensStatus()
+    @State private var showGrid = false
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if ready {
                 GeometryReader { canvas in
                     let size = framing.previewSize(in: canvas.size)
-                    Preview(camera: camera) { angle, ratio in
-                        if rotation != angle || aspect != ratio {
-                            Task { @MainActor in rotation = angle; aspect = ratio }
+                    ZStack {
+                        Preview(camera: camera, framingChanged: { angle, ratio in
+                            if rotation != angle || aspect != ratio {
+                                Task { @MainActor in rotation = angle; aspect = ratio }
+                            }
+                        }, lensChanged: { updated in
+                            lensStatus = updated
+                            flashAvailable = updated.flash
+                            if !updated.flash { flash = .off }
+                        })
+                        if !lensStatus.available {
+                            Color.black
+                            Text("Camera changing…").foregroundStyle(.white)
+                        } else if showGrid {
+                            GeometryReader { grid in
+                                Path { path in
+                                    for n in [CGFloat(1.0 / 3.0), CGFloat(2.0 / 3.0)] {
+                                        path.move(to: CGPoint(x: grid.size.width * n, y: 0))
+                                        path.addLine(to: CGPoint(x: grid.size.width * n, y: grid.size.height))
+                                        path.move(to: CGPoint(x: 0, y: grid.size.height * n))
+                                        path.addLine(to: CGPoint(x: grid.size.width, y: grid.size.height * n))
+                                    }
+                                }.stroke(.white.opacity(0.6), lineWidth: 1)
+                            }.allowsHitTesting(false)
                         }
                     }
                     .frame(width: size.width, height: size.height)
@@ -502,6 +737,17 @@ private struct CameraScreen: View {
 
     private var cameraMenu: some View {
         Menu {
+            Picker("Lens", selection: Binding(get: { lensStatus.selected }, set: { camera.chooseLens($0) })) {
+                ForEach(lensStatus.options) { lens in Text(lens.rawValue).tag(lens) }
+            }
+            if lensStatus.exposureValues.count > 1 {
+                Picker("Exposure", selection: Binding(get: { lensStatus.exposure }, set: { camera.setExposure($0) })) {
+                    ForEach(lensStatus.exposureValues, id: \.self) { value in
+                        Text(value == 0 ? "0 EV" : String(format: "%+.0f EV", value)).tag(value)
+                    }
+                }
+            }
+            Toggle("Composition grid", isOn: $showGrid)
             Picker("Framing", selection: $framing) {
                 ForEach(CameraFraming.allCases) { option in Text(option.rawValue).tag(option) }
             }
@@ -562,7 +808,8 @@ private struct CameraScreen: View {
                 }
             }
             Divider()
-            Link("Privacy policy", destination: URL(string: "https://opzero.sh/privacy")!)
+            Link("Camera privacy", destination: URL(string: "https://github.com/OpZero-sh/oz-cue-camera/blob/main/PRIVACY.md")!)
+            Link("OpZero privacy policy", destination: URL(string: "https://opzero.sh/privacy")!)
             Link("Support", destination: URL(string: "https://opzero.sh/support")!)
         } label: {
             Image(systemName: oz.enabled ? "icloud.fill" : "icloud")
@@ -613,7 +860,7 @@ private struct CameraScreen: View {
             .frame(width: 58, height: 58)
             .padding(4).overlay(Circle().stroke(.white, lineWidth: 2))
             .shadow(color: .black.opacity(0.65), radius: 4)
-        }.accessibilityLabel(countdown > 0 ? "Cancel timer" : "Take photo").disabled(!ready || busy)
+        }.accessibilityLabel(countdown > 0 ? "Cancel timer" : "Take photo").disabled(!ready || busy || (!lensStatus.available && countdown == 0))
     }
 
     private func cancelCountdown() {
@@ -623,7 +870,7 @@ private struct CameraScreen: View {
     }
 
     private func takePhoto() {
-        guard ready, !busy, phase == .active else { return }
+        guard ready, lensStatus.available, !busy, phase == .active else { return }
         busy = true
         status = ""
         shotSequence += 1
