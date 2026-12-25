@@ -1,5 +1,6 @@
 import AuthenticationServices
 import CryptoKit
+import Combine
 import AVFoundation
 import AVKit
 import ImageIO
@@ -37,6 +38,8 @@ private struct LensStatus: @unchecked Sendable {
     var exposureValues: [Float] = [0]
     var exposure: Float = 0
     var mirrorsPreview = false
+    var lockAvailable = false
+    var focusExposureLocked = false
     var device: AVCaptureDevice?
 }
 
@@ -60,9 +63,11 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
     private var configured = false
     private var completion: (@Sendable (String, SendablePhoto?) -> Void)?
     private var captureInFlight = false
+    private var captureID: Int64?
+    private var focusExposureLocked = false
 
     func start() async -> Bool {
-        guard await AVCaptureDevice.requestAccess(for: .video) else { return false }
+        guard await AVCaptureDevice.requestAccess(for: .video), !Task.isCancelled else { return false }
         return await withCheckedContinuation { continuation in
             queue.async {
                 if !self.configured {
@@ -101,9 +106,9 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
                     self.session.commitConfiguration()
                     self.configured = true
                 }
-                if !self.session.isRunning { self.session.startRunning() }
+                if !self.session.isRunning && !self.session.isInterrupted { self.session.startRunning() }
                 self.applyLens()
-                continuation.resume(returning: self.session.isRunning)
+                continuation.resume(returning: self.session.isRunning && !self.session.isInterrupted)
             }
         }
     }
@@ -199,6 +204,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         }
         session.addInput(newInput)
         cameraDevice = replacement
+        focusExposureLocked = false
         if let dimensions = replacement.activeFormat.supportedMaxPhotoDimensions.max(by: {
             Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
         }) {
@@ -235,13 +241,36 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         }) ?? (device?.position == .front)
         lensSink?(LensStatus(options: options, selected: selectedLens, available: directionAvailable,
                             flash: output.supportedFlashModes.contains(.on), exposureValues: supported,
-                            exposure: closest, mirrorsPreview: mirrored, device: device))
+                            exposure: closest, mirrorsPreview: mirrored,
+                            lockAvailable: device.map { $0.isFocusModeSupported(.locked) && $0.isExposureModeSupported(.locked) && $0.isFocusModeSupported(.continuousAutoFocus) && $0.isExposureModeSupported(.continuousAutoExposure) } ?? false,
+                            focusExposureLocked: focusExposureLocked, device: device))
+    }
+
+    // Freeze the device's current focus/exposure, not an arbitrary lens position.
+    // Face tracking stops while locked. A new tap or lens change restores auto.
+    func setFocusExposureLock(_ enabled: Bool) {
+        queue.async { self.applyFocusExposureLock(enabled) }
+    }
+
+    private func applyFocusExposureLock(_ enabled: Bool) {
+        guard !captureInFlight, let device = cameraDevice,
+              device.isFocusModeSupported(.locked), device.isExposureModeSupported(.locked),
+              device.isFocusModeSupported(.continuousAutoFocus), device.isExposureModeSupported(.continuousAutoExposure),
+              (try? device.lockForConfiguration()) != nil else { return }
+        device.focusMode = enabled ? .locked : .continuousAutoFocus
+        device.exposureMode = enabled ? .locked : .continuousAutoExposure
+        device.isSubjectAreaChangeMonitoringEnabled = !enabled
+        device.unlockForConfiguration()
+        focusExposureLocked = enabled
+        trackedFace = nil
+        faceSink?(faces, nil)
+        sendLensStatus()
     }
 
     func setExposure(_ bias: Float) {
         guard bias.isFinite else { return }
         queue.async {
-            guard !self.captureInFlight, let device = self.cameraDevice,
+            guard !self.captureInFlight, !self.focusExposureLocked, let device = self.cameraDevice,
                   (try? device.lockForConfiguration()) != nil else { return }
             let value = min(device.maxExposureTargetBias, max(device.minExposureTargetBias, bias))
             device.setExposureTargetBias(value, completionHandler: nil)
@@ -293,6 +322,9 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
 
     func focus(at point: CGPoint, faceID: Int?) {
         queue.async {
+            guard !self.captureInFlight else { return }
+            if self.focusExposureLocked { self.applyFocusExposureLock(false) }
+            guard !self.focusExposureLocked else { return }
             self.trackedFace = faceID
             self.lastSeen = .now
             self.lastFocus = .now
@@ -302,7 +334,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
     }
 
     private func adjustFocus(at point: CGPoint) {
-        guard let device = cameraDevice, (try? device.lockForConfiguration()) != nil else { return }
+        guard !focusExposureLocked, !captureInFlight, let device = cameraDevice, (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
         if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus) {
             device.focusPointOfInterest = point
@@ -316,7 +348,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
 
     func capture(rotation: CGFloat, aspect: CGFloat, flash: AVCaptureDevice.FlashMode, complete: @escaping @Sendable (String, SendablePhoto?) -> Void) {
         queue.async {
-            guard self.session.isRunning, self.directionAvailable, !self.captureInFlight else {
+            guard self.session.isRunning, !self.session.isInterrupted, self.directionAvailable, !self.captureInFlight else {
                 complete("Camera isn’t ready.", nil)
                 return
             }
@@ -335,6 +367,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
             }
             settings.photoQualityPrioritization = .quality
             if self.output.supportedFlashModes.contains(flash) { settings.flashMode = flash }
+            self.captureID = settings.uniqueID
             self.output.capturePhoto(with: settings, delegate: self)
         }
     }
@@ -359,8 +392,23 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         return CGImageDestinationFinalize(writer) ? result as Data : nil
     }
 
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: (any Error)?) {
+    // Ignore abandoned callbacks from a previous capture after a media-services reset.
+    func recoverFromRuntimeError() {
         queue.async {
+            let abandoned = self.completion
+            self.completion = nil
+            self.captureID = nil
+            self.captureInFlight = false
+            abandoned?("Camera paused before the photo was captured. Try again.", nil)
+            if self.focusExposureLocked { self.applyFocusExposureLock(false) }
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: (any Error)?) {
+        let id = resolvedSettings.uniqueID
+        queue.async {
+            guard self.captureID == id else { return }
+            self.captureID = nil
             self.captureInFlight = false
             if let complete = self.completion {
                 self.completion = nil
@@ -374,8 +422,9 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: (any Error)?) {
         let data = error == nil ? photo.fileDataRepresentation() : nil
+        let id = photo.resolvedSettings.uniqueID
         queue.async {
-            guard let complete = self.completion else { return }
+            guard self.captureID == id, let complete = self.completion else { return }
             self.completion = nil
             guard let data, let framed = Self.crop(data, to: self.frameAspect) else {
                 complete("Couldn’t process the photo.", nil)
@@ -526,21 +575,48 @@ private struct Preview: UIViewRepresentable {
     }
 }
 
+private enum CueStyle: String, CaseIterable, Identifiable {
+    case star = "Dancing star"
+    case smile = "Hello smile"
+    case ball = "Bouncing ball"
+    case rainbow = "Rainbow"
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .star: "star.fill"
+        case .smile: "face.smiling.fill"
+        case .ball: "circle.fill"
+        case .rainbow: "rainbow"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .star: .yellow
+        case .smile: .orange
+        case .ball: .mint
+        case .rainbow: .pink
+        }
+    }
+}
+
 private struct Cue: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let url: URL?
     let countdown: Int
+    let style: CueStyle
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let url { CueLoop(url: url).id(url).ignoresSafeArea() }
             else {
                 TimelineView(.animation) { time in
-                    let pulse = sin(time.date.timeIntervalSinceReferenceDate * 5)
-                    Image(systemName: "star.fill").font(.system(size: 130, weight: .bold))
-                        .foregroundStyle(.yellow).scaleEffect(1 + 0.12 * pulse)
-                        .rotationEffect(.degrees(8 * pulse))
+                    let pulse = reduceMotion ? 0 : sin(time.date.timeIntervalSinceReferenceDate * 5)
+                    Image(systemName: style.symbol).font(.system(size: 130, weight: .bold))
+                        .foregroundStyle(style.color).scaleEffect(1 + 0.12 * pulse)
+                        .rotationEffect(.degrees(style == .ball ? 0 : 8 * pulse))
+                        .offset(y: style == .ball ? CGFloat(28 * pulse) : 0)
                 }
-                .accessibilityLabel("Animated star")
+                .accessibilityLabel(style.rawValue)
             }
             if countdown > 0 {
                 Text("\(countdown)").font(.system(size: 128, weight: .heavy, design: .rounded))
@@ -574,6 +650,11 @@ private struct CueLoop: UIViewRepresentable {
 @main struct DuoCueApp: App {
     var body: some Scene { WindowGroup { CameraScreen() } }
 }
+private struct CameraStartKey: Hashable {
+    var active: Bool
+    var attempt: Int
+}
+
 private struct CameraScreen: View {
     @Environment(\.scenePhase) private var phase
     @State private var camera = Camera()
@@ -581,6 +662,7 @@ private struct CameraScreen: View {
     @State private var selection: PhotosPickerItem?
     @State private var clip: URL?
     @State private var cueEnabled = true
+    @State private var cueStyle: CueStyle = .star
     @State private var outsideAvailable = false
     @State private var ready = false
     @State private var busy = false
@@ -598,6 +680,8 @@ private struct CameraScreen: View {
     @State private var shotSequence = 0
     @State private var lensStatus = LensStatus()
     @State private var showGrid = false
+    @State private var sessionInterrupted = false
+    @State private var recovery = 0
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -645,7 +729,7 @@ private struct CameraScreen: View {
                             Button { clearClip(); selection = nil } label: {
                                 Image(systemName: "star").frame(width: 44, height: 44)
                                     .background(.black.opacity(0.55), in: .circle)
-                            }.accessibilityLabel("Use animated star")
+                            }.accessibilityLabel("Use built-in cue")
                         }
                         cameraMenu
                         cloudMenu
@@ -654,12 +738,20 @@ private struct CameraScreen: View {
                     .padding(.top, 6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-                    if !ready {
-                        Text("Camera unavailable. Check camera access in Settings.")
-                            .multilineTextAlignment(.center)
-                            .padding(12)
-                            .background(.black.opacity(0.7), in: .rect(cornerRadius: 12))
-                            .padding()
+                    if !ready || sessionInterrupted {
+                        VStack(spacing: 10) {
+                            Text(sessionInterrupted ? "Camera paused" : "Camera unavailable")
+                            Button("Retry camera") { recovery += 1 }.buttonStyle(.borderedProminent)
+                            if AVCaptureDevice.authorizationStatus(for: .video) == .denied,
+                               let settings = URL(string: UIApplication.openSettingsURLString) {
+                                Link("Open Settings", destination: settings)
+                            }
+                        }.multilineTextAlignment(.center).padding(14)
+                            .background(.black.opacity(0.75), in: .rect(cornerRadius: 12)).padding()
+                    } else if lensStatus.focusExposureLocked {
+                        Text("AE / AF locked").font(.caption.bold()).foregroundStyle(.yellow)
+                            .padding(6).background(.black.opacity(0.6), in: .capsule)
+                            .frame(maxHeight: .infinity, alignment: .center).allowsHitTesting(false)
                     }
 
                     if landscape {
@@ -698,19 +790,37 @@ private struct CameraScreen: View {
         .preferredColorScheme(.dark)
         .sceneAccessory {
             CameraCaptureAccessory(isEnabled: $cueEnabled) {
-                Cue(url: clip, countdown: countdown)
+                Cue(url: clip, countdown: countdown, style: cueStyle)
             }.onAvailabilityChange { outsideAvailable = $0 }
         }
-        .task(id: phase) {
+        .task(id: CameraStartKey(active: phase == .active, attempt: recovery)) {
             if phase == .active {
-                ready = await camera.start()
-                if ready { flashAvailable = await camera.flashSupported() }
+                let running = await camera.start()
+                guard !Task.isCancelled else { return }
+                ready = running
+                sessionInterrupted = !running && camera.session.isInterrupted
+                if running { flashAvailable = await camera.flashSupported() }
                 else { flashAvailable = false }
-                if Task.isCancelled { camera.stop() }
             } else {
                 cancelCountdown()
                 camera.stop()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.wasInterruptedNotification, object: camera.session).receive(on: RunLoop.main)) { _ in
+            sessionInterrupted = true
+            cancelCountdown()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.interruptionEndedNotification, object: camera.session).receive(on: RunLoop.main)) { _ in
+            if phase == .active { recovery += 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureSession.runtimeErrorNotification, object: camera.session).receive(on: RunLoop.main)) { note in
+            sessionInterrupted = true
+            cancelCountdown()
+            camera.recoverFromRuntimeError()
+            // Media services reset can be recovered by restarting the configured session.
+            // Other errors remain visible with an explicit retry, rather than a retry loop.
+            if let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError,
+               error.code == .mediaServicesWereReset, phase == .active { recovery += 1 }
         }
         .sheet(isPresented: $showLastShot) {
             NavigationStack {
@@ -754,7 +864,10 @@ private struct CameraScreen: View {
             Picker("Lens", selection: Binding(get: { lensStatus.selected }, set: { camera.chooseLens($0) })) {
                 ForEach(lensStatus.options) { lens in Text(lens.rawValue).tag(lens) }
             }
-            if lensStatus.exposureValues.count > 1 {
+            if lensStatus.lockAvailable {
+                Toggle("Lock focus & exposure", isOn: Binding(get: { lensStatus.focusExposureLocked }, set: { camera.setFocusExposureLock($0) }))
+            }
+            if lensStatus.exposureValues.count > 1 && !lensStatus.focusExposureLocked {
                 Picker("Exposure", selection: Binding(get: { lensStatus.exposure }, set: { camera.setExposure($0) })) {
                     ForEach(lensStatus.exposureValues, id: \.self) { value in
                         Text(value == 0 ? "0 EV" : String(format: "%+.0f EV", value)).tag(value)
@@ -762,6 +875,9 @@ private struct CameraScreen: View {
                 }
             }
             Toggle("Composition grid", isOn: $showGrid)
+            Picker("Built-in outer cue", selection: Binding(get: { cueStyle }, set: { cueStyle = $0; clearClip(); selection = nil })) {
+                ForEach(CueStyle.allCases) { cue in Text(cue.rawValue).tag(cue) }
+            }
             Picker("Framing", selection: $framing) {
                 ForEach(CameraFraming.allCases) { option in Text(option.rawValue).tag(option) }
             }
@@ -783,7 +899,7 @@ private struct CameraScreen: View {
         }
         .accessibilityLabel("Camera settings")
         .accessibilityValue(framing.rawValue)
-        .disabled(busy || countdown > 0)
+        .disabled(busy || countdown > 0 || sessionInterrupted)
     }
 
     @ViewBuilder private var shotThumbnail: some View {
@@ -874,7 +990,7 @@ private struct CameraScreen: View {
             .frame(width: 58, height: 58)
             .padding(4).overlay(Circle().stroke(.white, lineWidth: 2))
             .shadow(color: .black.opacity(0.65), radius: 4)
-        }.accessibilityLabel(countdown > 0 ? "Cancel timer" : "Take photo").disabled(!ready || busy || (!lensStatus.available && countdown == 0))
+        }.accessibilityLabel(countdown > 0 ? "Cancel timer" : "Take photo").disabled(!ready || sessionInterrupted || busy || (!lensStatus.available && countdown == 0))
     }
 
     private func cancelCountdown() {
@@ -884,7 +1000,7 @@ private struct CameraScreen: View {
     }
 
     private func takePhoto() {
-        guard ready, lensStatus.available, !busy, phase == .active else { return }
+        guard ready, !sessionInterrupted, lensStatus.available, !busy, phase == .active else { return }
         busy = true
         status = ""
         shotSequence += 1
