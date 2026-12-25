@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 // Preview and capture must use the same ratio. Ratios rotate with the display;
 // screen mode preserves the original full-bleed behavior.

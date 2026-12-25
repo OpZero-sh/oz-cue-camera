@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 func near(_ a: CGFloat, _ b: CGFloat) { precondition(abs(a - b) < 0.001, "\(a) != \(b)") }
 
