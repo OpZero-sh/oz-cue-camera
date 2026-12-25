@@ -59,6 +59,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
     private static let cropContext = CIContext()
     private var configured = false
     private var completion: (@Sendable (String, SendablePhoto?) -> Void)?
+    private var captureInFlight = false
 
     func start() async -> Bool {
         guard await AVCaptureDevice.requestAccess(for: .video) else { return false }
@@ -163,7 +164,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
     private func applyLens() {
         // A fold or picker change during still capture must not replace the
         // input until the current photo's data is delivered.
-        guard configured, completion == nil, let map = directionMap else { sendLensStatus(); return }
+        guard configured, !captureInFlight, let map = directionMap else { sendLensStatus(); return }
         let options = lensOptions(in: map)
         if !options.contains(selectedLens), selectedLens != .selfie, options.contains(.scene) {
             selectedLens = .scene
@@ -203,8 +204,9 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         }) {
             output.maxPhotoDimensions = dimensions
         }
-        if metadata.availableMetadataObjectTypes.contains(.face) { metadata.metadataObjectTypes = [.face] }
-        else { metadata.metadataObjectTypes = [] }
+        if session.outputs.contains(where: { $0 === metadata }) {
+            metadata.metadataObjectTypes = metadata.availableMetadataObjectTypes.contains(.face) ? [.face] : []
+        }
         if (try? replacement.lockForConfiguration()) != nil {
             if replacement.isFocusModeSupported(.continuousAutoFocus) { replacement.focusMode = .continuousAutoFocus }
             if replacement.isExposureModeSupported(.continuousAutoExposure) { replacement.exposureMode = .continuousAutoExposure }
@@ -239,7 +241,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
     func setExposure(_ bias: Float) {
         guard bias.isFinite else { return }
         queue.async {
-            guard self.completion == nil, let device = self.cameraDevice,
+            guard !self.captureInFlight, let device = self.cameraDevice,
                   (try? device.lockForConfiguration()) != nil else { return }
             let value = min(device.maxExposureTargetBias, max(device.minExposureTargetBias, bias))
             device.setExposureTargetBias(value, completionHandler: nil)
@@ -259,7 +261,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
     func zoom(by scale: CGFloat) {
         guard scale.isFinite, scale > 0 else { return }
         queue.async {
-            guard self.completion == nil, let device = self.cameraDevice,
+            guard !self.captureInFlight, let device = self.cameraDevice,
                   (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
             let upper = min(8, device.maxAvailableVideoZoomFactor)
@@ -314,10 +316,11 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
 
     func capture(rotation: CGFloat, aspect: CGFloat, flash: AVCaptureDevice.FlashMode, complete: @escaping @Sendable (String, SendablePhoto?) -> Void) {
         queue.async {
-            guard self.session.isRunning, self.directionAvailable, self.completion == nil else {
+            guard self.session.isRunning, self.directionAvailable, !self.captureInFlight else {
                 complete("Camera isn’t ready.", nil)
                 return
             }
+            self.captureInFlight = true
             self.completion = complete
             self.frameAspect = aspect
             if let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(rotation) {
@@ -356,13 +359,24 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         return CGImageDestinationFinalize(writer) ? result as Data : nil
     }
 
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: (any Error)?) {
+        queue.async {
+            self.captureInFlight = false
+            if let complete = self.completion {
+                self.completion = nil
+                complete("Couldn’t capture the photo.", nil)
+            }
+            // The terminal capture delegate, not the processing callback, is
+            // the point where replacing the input is safe.
+            self.applyLens()
+        }
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: (any Error)?) {
         let data = error == nil ? photo.fileDataRepresentation() : nil
         queue.async {
             guard let complete = self.completion else { return }
             self.completion = nil
-            // Apply a deferred posture or lens change only after this still.
-            self.applyLens()
             guard let data, let framed = Self.crop(data, to: self.frameAspect) else {
                 complete("Couldn’t process the photo.", nil)
                 return
