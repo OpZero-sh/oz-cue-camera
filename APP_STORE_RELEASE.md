@@ -9,11 +9,13 @@ Position as an everyday full-screen camera that helps people capture kids, pets 
 - [x] Rear-camera pinch zoom, flash controls on supported devices, cancelable 3/10-second timer shown on the subject-facing display, last saved shot preview.
 - [x] Existing tap/face autofocus and optional locally imported muted video/animated star cue.
 - [x] Independent Apple Photos save, optional explicit OZ Photos upload, privacy and support links. No assumption that the real cloud copy is verified.
-- [ ] Compile/test on actual SDK CI; device test on physical iPhone Duo and conventional iPhone; no public feature claims until actual behavior is confirmed.
+- [x] Unsigned exact-main iOS compile and geometry tests on Xcode 27.3 (run 51799013855); physical iPhone Duo/conventional iPhone behavior remains to be verified.
 - [x] Direction-aware scene/selfie and available physical ultra-wide/telephoto selection using AVKit's coordinator, rotation coordinator, preview mirroring, supported exposure compensation and composition grid (source; device acceptance pending).
-- [ ] Add AE/AF lock, horizon level, robust session interruption/resume.
+- [x] Source: supported AE/AF lock, explicit unlock by tap, restart on session interruption end/media-services reset and manual retry otherwise. Lock and retry need physical QA.
+- [ ] Add horizon level.
 - [ ] Add rapid capture/burst and actual video recording with rotation/aspect, microphone permission and a visible recording state; preserve movie quality, local saving first. Imported cue movies are not recorded video. Test app backgrounding, audio interruptions and low storage.
-- [ ] Add built-in attention cues and optional live subject-facing preview/countdown, accessible controls and usable layouts with fold/rotate. Do not ship copyrighted cue media. Longer-term: Live Photos, RAW/ProRAW, HEIF/HDR options where supported, camera/volume/lock-screen controls, favorites and teleprompter.
+- [x] Source: built-in dancing star, smiling face, bouncing ball and rainbow cues with reduced-motion behavior; existing imported clip remains optional.
+- [ ] Add optional live subject-facing preview, additional accessible controls and usable layouts with fold/rotate. Do not ship copyrighted cue media. Longer-term: Live Photos, RAW/ProRAW, HEIF/HDR options where supported, camera/volume/lock-screen controls, favorites and teleprompter.
 
 ## Submission materials (prepare in App Store Connect for the actual release build)
 - Name: OZ Cue Camera; subtitle candidate: Full-screen camera & cues (25 characters); category Photo & Video. Description candidate: "Frame photos the way you want, in portrait or landscape. Focus on your subject, then show an animation or your own selected clip on iPhone Duo's outer display. Save to Apple Photos; optionally add a copy to your OZ Photos library." Revise against tested build.
@@ -27,8 +29,9 @@ Position as an everyday full-screen camera that helps people capture kids, pets 
 ## Acceptance matrix
 - Synthetic framing geometry in CI (both orientations, regular and Duo viewport, crop and invalid input).
 - Physical Duo open portrait/landscape: compare edge-marked test card preview and actual file dimensions/orientation for each ratio; check timer cancel after leaving foreground, flash off/on/auto, zoom, selected face tracking, repeated shots and thumbnail. Check fold/unfold, verify no stretched image or covered controls.
-- Conventional iPhone: rear-camera framing, controls, save and permission denial; no misleading outer-display availability. Front camera/lens switching must be tested on real hardware; video needs implementation and real device testing.
+- Conventional iPhone: rear-camera framing, controls, save and permission denial (deny Photos on first shot, grant permission in Settings, return and capture again); no misleading outer-display availability. Front camera/lens switching must be tested on real hardware; video needs implementation and real device testing.
 - OZ Photos off: take two photos offline; no upload and both in Apple Photos. Optional connection on: one test photo in Apple Photos and exactly one OZ asset; retry, disconnect and relaunch, verify no unexpected transfer of cue clips. Confirm upload failures cannot overwrite status of a more recent shot.
-- Local/optional cloud data disclosures and external links verified before submission.
+- Verify lock on a supported lens, move to a different focus distance without refocusing, tap to unlock, then change lens; verify unlock and face tracking. Interruptions: start timer, background or temporarily interrupt camera, return, test restart/retry and take a real photo. No stale previous capture callback should resolve a new shot.
+- Local/optional cloud data disclosures and external links verified before submission. Test signed-out native OAuth for account creation; if signup offered, provide a functional in-app account deletion initiation/direct route and actual privacy disclosures under [Apple 5.1.1(v)](https://developer.apple.com/help/app-review/guideline-reference/5-1-1-account-deletion). Disconnect alone and privacy email alone do not satisfy that requirement.
 
 Sources: [Apple review guidelines](https://developer.apple.com/app-store/review/guidelines/), [screenshot requirements](https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/), [review steps](https://developer.apple.com/help/app-store-connect/manage-submissions-to-app-review/submit-an-app/), [Duo camera direction](https://developer.apple.com/documentation/avkit/choosing-a-camera-by-the-direction-it-faces), [Duo camera accessories](https://developer.apple.com/documentation/avfoundation/registering-a-camera-capture-accessory-on-iphone-duo).
