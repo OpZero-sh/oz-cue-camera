@@ -10,7 +10,8 @@ Position as an everyday full-screen camera that helps people capture kids, pets 
 - [x] Existing tap/face autofocus and optional locally imported muted video/animated star cue.
 - [x] Independent Apple Photos save, optional explicit OZ Photos upload, privacy and support links. No assumption that the real cloud copy is verified.
 - [ ] Compile/test on actual SDK CI; device test on physical iPhone Duo and conventional iPhone; no public feature claims until actual behavior is confirmed.
-- [ ] Add device-direction-aware front/rear and optical lens selector (use AVKit's current camera direction coordinator for fold/unfold), exposure/AE-AF lock, grid/level, robust session interruption/resume.
+- [x] Direction-aware scene/selfie and available physical ultra-wide/telephoto selection using AVKit's coordinator, rotation coordinator, preview mirroring, supported exposure compensation and composition grid (source; device acceptance pending).
+- [ ] Add AE/AF lock, horizon level, robust session interruption/resume.
 - [ ] Add rapid capture/burst and actual video recording with rotation/aspect, microphone permission and a visible recording state; preserve movie quality, local saving first. Imported cue movies are not recorded video. Test app backgrounding, audio interruptions and low storage.
 - [ ] Add built-in attention cues and optional live subject-facing preview/countdown, accessible controls and usable layouts with fold/rotate. Do not ship copyrighted cue media. Longer-term: Live Photos, RAW/ProRAW, HEIF/HDR options where supported, camera/volume/lock-screen controls, favorites and teleprompter.
 
@@ -26,7 +27,7 @@ Position as an everyday full-screen camera that helps people capture kids, pets 
 ## Acceptance matrix
 - Synthetic framing geometry in CI (both orientations, regular and Duo viewport, crop and invalid input).
 - Physical Duo open portrait/landscape: compare edge-marked test card preview and actual file dimensions/orientation for each ratio; check timer cancel after leaving foreground, flash off/on/auto, zoom, selected face tracking, repeated shots and thumbnail. Check fold/unfold, verify no stretched image or covered controls.
-- Conventional iPhone: rear-camera framing, controls, save and permission denial; no misleading outer-display availability. Front camera/lens switching and video need real device testing after implemented.
+- Conventional iPhone: rear-camera framing, controls, save and permission denial; no misleading outer-display availability. Front camera/lens switching must be tested on real hardware; video needs implementation and real device testing.
 - OZ Photos off: take two photos offline; no upload and both in Apple Photos. Optional connection on: one test photo in Apple Photos and exactly one OZ asset; retry, disconnect and relaunch, verify no unexpected transfer of cue clips. Confirm upload failures cannot overwrite status of a more recent shot.
 - Local/optional cloud data disclosures and external links verified before submission.
 
