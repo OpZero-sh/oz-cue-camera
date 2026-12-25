@@ -1,0 +1,29 @@
+name: Camera build and geometry
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Select newest installed stable Xcode 27
+        run: |
+          set -euo pipefail
+          XCODE="$(find /Applications -maxdepth 1 -type d -name 'Xcode_27.*.app' | sort -V | tail -1)"
+          if [[ -n "$XCODE" ]]; then sudo xcode-select -s "$XCODE/Contents/Developer"; fi
+          xcodebuild -version
+          xcodebuild -showsdks
+      - name: Test aspect and crop geometry
+        run: |
+          swiftc CameraFraming.swift Tests/main.swift -o "$RUNNER_TEMP/camera-framing-tests"
+          "$RUNNER_TEMP/camera-framing-tests"
+      - name: Compile iOS app without signing
+        run: |
+          set -o pipefail
+          xcodebuild -project DuoCue.xcodeproj -target DuoCue -configuration Release -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build

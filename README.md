@@ -1,10 +1,14 @@
 # OZ Cue Camera
 
-A native iPhone Duo camera. Frame on the inner display and loop a clip from Photos (or an animated star) on the subject-facing display. The camera uses full-screen framing in portrait and landscape, with tap-to-focus and tap-to-track detected faces.
+A native iPhone Duo camera. Frame on the inner display and loop a clip from Photos (or an animated star) on the subject-facing display. Full-screen, 4:3, 16:9 and square framing rotate with the device; rear-camera pinch zoom, supported flash modes, timer, last-shot preview, tap-to-focus and tap-to-track faces are available in the build 4 source. See the [App Store release checklist](APP_STORE_RELEASE.md) for physical device acceptance and remaining launch work.
 
 ## Build and run
 
 Open DuoCue.xcodeproj in Xcode 27.3 or later. Select your own signing team and bundle identifier, then run on an iPhone Duo with iOS 27.1 or later. The real outer display and rear camera require a physical device. Leave orientation lock off to test landscape.
+
+## Build validation
+
+The GitHub Actions workflow checks geometry and compiles the unsigned iOS simulator target. A successful simulator build does not prove physical camera, outer display, or cloud upload behavior.
 
 ## Photo destinations
 

@@ -33,6 +33,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
     private var lastFocus = Date.distantPast
     private var lastSeen = Date.distantPast
     private var frameAspect: CGFloat = 1
+    private static let cropContext = CIContext()
     private var configured = false
     private var completion: (@Sendable (String, SendablePhoto?) -> Void)?
 
@@ -66,6 +67,13 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
                         device.isSubjectAreaChangeMonitoringEnabled = true
                         device.unlockForConfiguration()
                     }
+                    // Request the largest encoded still the active capture format supports.
+                    if let resolution = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
+                        Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
+                    }) {
+                        self.output.maxPhotoDimensions = resolution
+                    }
+                    self.output.maxPhotoQualityPrioritization = .quality
                     self.session.commitConfiguration()
                     self.configured = true
                 }
@@ -77,6 +85,27 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
 
     func stop() {
         queue.async { if self.session.isRunning { self.session.stopRunning() } }
+    }
+
+    func flashSupported() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.output.supportedFlashModes.contains(.on))
+            }
+        }
+    }
+
+    func zoom(by scale: CGFloat) {
+        guard scale.isFinite, scale > 0 else { return }
+        queue.async {
+            guard self.completion == nil, let device = self.cameraDevice,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            let upper = min(8, device.maxAvailableVideoZoomFactor)
+            let lower = device.minAvailableVideoZoomFactor
+            guard upper >= lower else { return }
+            device.videoZoomFactor = min(upper, max(lower, device.videoZoomFactor * scale))
+        }
     }
 
     func setFaceSink(_ sink: @escaping @Sendable ([AVMetadataFaceObject], Int?) -> Void) {
@@ -122,7 +151,7 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         }
     }
 
-    func capture(rotation: CGFloat, aspect: CGFloat, complete: @escaping @Sendable (String, SendablePhoto?) -> Void) {
+    func capture(rotation: CGFloat, aspect: CGFloat, flash: AVCaptureDevice.FlashMode, complete: @escaping @Sendable (String, SendablePhoto?) -> Void) {
         queue.async {
             guard self.session.isRunning, self.completion == nil else {
                 complete("Camera isn’t ready.", nil)
@@ -133,7 +162,16 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
             if let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(rotation) {
                 connection.videoRotationAngle = rotation
             }
-            self.output.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+            let settings = self.output.availablePhotoCodecTypes.contains(.jpeg)
+                ? AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+                : AVCapturePhotoSettings()
+            let dimensions = self.output.maxPhotoDimensions
+            if dimensions.width > 0 && dimensions.height > 0 {
+                settings.maxPhotoDimensions = dimensions
+            }
+            settings.photoQualityPrioritization = .quality
+            if self.output.supportedFlashModes.contains(flash) { settings.flashMode = flash }
+            self.output.capturePhoto(with: settings, delegate: self)
         }
     }
 
@@ -141,13 +179,15 @@ private final class Camera: NSObject, AVCapturePhotoCaptureDelegate, AVCaptureMe
         guard aspect.isFinite, aspect > 0,
               let source = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
         let bounds = source.extent
-        var width = bounds.width
-        var height = bounds.height
-        if width / height > aspect { width = floor(height * aspect) }
-        else { height = floor(width / aspect) }
-        let rect = CGRect(x: floor(bounds.midX - width / 2), y: floor(bounds.midY - height / 2),
-                          width: width, height: height)
-        guard let frame = CIContext().createCGImage(source, from: rect) else { return nil }
+        guard let rect = CameraFraming.cropRect(in: bounds, aspect: aspect) else { return nil }
+        // Preserve the camera's complete original JPEG (including orientation/EXIF)
+        // when framing already matches; don't decode/re-encode unnecessarily.
+        if rect == bounds,
+           let imageSource = CGImageSourceCreateWithData(data as CFData, nil),
+           let type = CGImageSourceGetType(imageSource), type as String == UTType.jpeg.identifier {
+            return data
+        }
+        guard let frame = cropContext.createCGImage(source, from: rect) else { return nil }
         let result = NSMutableData()
         guard let writer = CGImageDestinationCreateWithData(result, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(writer, frame,
@@ -184,6 +224,7 @@ private final class PreviewView: UIView {
     var video: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     var framingChanged: ((CGFloat, CGFloat) -> Void)?
     var focus: ((CGPoint, Int?) -> Void)?
+    var zoom: ((CGFloat) -> Void)?
     private var frameLayers: [CAShapeLayer] = []
     private var visibleFaces: [(Int, CGRect)] = []
 
@@ -214,6 +255,13 @@ private final class PreviewView: UIView {
         let focusPoint = target.map { CGPoint(x: $0.1.midX, y: $0.1.midY) } ?? point
         focus?(video.captureDevicePointConverted(fromLayerPoint: focusPoint), target?.0)
     }
+    @objc func pinched(_ recognizer: UIPinchGestureRecognizer) {
+        if recognizer.state == .changed {
+            zoom?(recognizer.scale)
+            recognizer.scale = 1
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let angle: CGFloat
@@ -238,10 +286,12 @@ private struct Preview: UIViewRepresentable {
         view.video.session = camera.session
         view.framingChanged = framingChanged
         view.focus = { camera.focus(at: $0, faceID: $1) }
+        view.zoom = { camera.zoom(by: $0) }
         camera.setFaceSink { [weak view] faces, selected in
             Task { @MainActor in view?.showFaces(faces, selected: selected) }
         }
         view.addGestureRecognizer(UITapGestureRecognizer(target: view, action: #selector(PreviewView.tapped(_:))))
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: view, action: #selector(PreviewView.pinched(_:))))
         return view
     }
     func updateUIView(_ uiView: PreviewView, context: Context) {
@@ -252,6 +302,7 @@ private struct Preview: UIViewRepresentable {
 
 private struct Cue: View {
     let url: URL?
+    let countdown: Int
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -264,6 +315,11 @@ private struct Cue: View {
                         .rotationEffect(.degrees(8 * pulse))
                 }
                 .accessibilityLabel("Animated star")
+            }
+            if countdown > 0 {
+                Text("\(countdown)").font(.system(size: 128, weight: .heavy, design: .rounded))
+                    .foregroundStyle(.white).shadow(color: .black, radius: 12)
+                    .accessibilityLabel("Photo in \(countdown) seconds")
             }
         }
     }
@@ -305,14 +361,29 @@ private struct CameraScreen: View {
     @State private var rotation: CGFloat = 90
     @State private var aspect: CGFloat = 1
     @State private var status = ""
+    @State private var framing = CameraFraming.screen
+    @State private var flashAvailable = false
+    @State private var flash: AVCaptureDevice.FlashMode = .off
+    @State private var timerSeconds = 0
+    @State private var countdown = 0
+    @State private var countdownTask: Task<Void, Never>?
+    @State private var lastShot: UIImage?
+    @State private var showLastShot = false
+    @State private var shotSequence = 0
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if ready {
-                Preview(camera: camera) { angle, ratio in
-                    if rotation != angle || aspect != ratio {
-                        Task { @MainActor in rotation = angle; aspect = ratio }
+                GeometryReader { canvas in
+                    let size = framing.previewSize(in: canvas.size)
+                    Preview(camera: camera) { angle, ratio in
+                        if rotation != angle || aspect != ratio {
+                            Task { @MainActor in rotation = angle; aspect = ratio }
+                        }
                     }
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .position(x: canvas.size.width / 2, y: canvas.size.height / 2)
                 }.ignoresSafeArea()
             }
             GeometryReader { geometry in
@@ -327,6 +398,7 @@ private struct CameraScreen: View {
                                     .background(.black.opacity(0.55), in: .circle)
                             }.accessibilityLabel("Use animated star")
                         }
+                        cameraMenu
                         cloudMenu
                     }
                     .padding(.horizontal, 12)
@@ -345,6 +417,7 @@ private struct CameraScreen: View {
                         VStack(spacing: 12) {
                             shutter
                             cueToggle
+                            shotThumbnail
                         }
                         .padding(.trailing, 12)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
@@ -359,10 +432,15 @@ private struct CameraScreen: View {
                             ZStack(alignment: .leading) {
                                 shutter.frame(maxWidth: .infinity)
                                 cueToggle.padding(.leading, 18)
+                                HStack { Spacer(); shotThumbnail }.padding(.trailing, 18)
                             }
                         }
                         .padding(.bottom, 10)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    }
+                    if countdown > 0 {
+                        Text("\(countdown)").font(.system(size: 80, weight: .bold, design: .rounded))
+                            .shadow(color: .black, radius: 6).allowsHitTesting(false)
                     }
                 }
                 .foregroundStyle(.white)
@@ -371,12 +449,30 @@ private struct CameraScreen: View {
         .preferredColorScheme(.dark)
         .sceneAccessory {
             CameraCaptureAccessory(isEnabled: $cueEnabled) {
-                Cue(url: clip)
+                Cue(url: clip, countdown: countdown)
             }.onAvailabilityChange { outsideAvailable = $0 }
         }
         .task(id: phase) {
-            if phase == .active { ready = await camera.start(); if Task.isCancelled { camera.stop() } }
-            else { camera.stop() }
+            if phase == .active {
+                ready = await camera.start()
+                if ready { flashAvailable = await camera.flashSupported() }
+                else { flashAvailable = false }
+                if Task.isCancelled { camera.stop() }
+            } else {
+                cancelCountdown()
+                camera.stop()
+            }
+        }
+        .sheet(isPresented: $showLastShot) {
+            NavigationStack {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    if let lastShot { Image(uiImage: lastShot).resizable().scaledToFit() }
+                }
+                .navigationTitle("Last photo")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showLastShot = false } } }
+            }.preferredColorScheme(.dark)
         }
         .task(id: selection) {
             guard let selection else { return }
@@ -404,6 +500,52 @@ private struct CameraScreen: View {
         }
     }
 
+    private var cameraMenu: some View {
+        Menu {
+            Picker("Framing", selection: $framing) {
+                ForEach(CameraFraming.allCases) { option in Text(option.rawValue).tag(option) }
+            }
+            if flashAvailable {
+                Picker("Flash", selection: $flash) {
+                    Text("Off").tag(AVCaptureDevice.FlashMode.off)
+                    Text("Auto").tag(AVCaptureDevice.FlashMode.auto)
+                    Text("On").tag(AVCaptureDevice.FlashMode.on)
+                }
+            }
+            Picker("Timer", selection: $timerSeconds) {
+                Text("Off").tag(0)
+                Text("3 seconds").tag(3)
+                Text("10 seconds").tag(10)
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                .background(.black.opacity(0.55), in: .circle)
+        }
+        .accessibilityLabel("Camera settings")
+        .accessibilityValue(framing.rawValue)
+        .disabled(busy || countdown > 0)
+    }
+
+    @ViewBuilder private var shotThumbnail: some View {
+        if let lastShot {
+            Button { showLastShot = true } label: {
+                Image(uiImage: lastShot).resizable().scaledToFill().frame(width: 44, height: 44)
+                    .clipShape(.rect(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.8), lineWidth: 1))
+            }.accessibilityLabel("View last saved photo")
+        } else { Color.clear.frame(width: 44, height: 44).allowsHitTesting(false) }
+    }
+
+    private static func thumbnail(_ bytes: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: 1200
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
     private var cloudMenu: some View {
         Menu {
             if oz.connected {
@@ -419,6 +561,9 @@ private struct CameraScreen: View {
                     }
                 }
             }
+            Divider()
+            Link("Privacy policy", destination: URL(string: "https://opzero.sh/privacy")!)
+            Link("Support", destination: URL(string: "https://opzero.sh/support")!)
         } label: {
             Image(systemName: oz.enabled ? "icloud.fill" : "icloud")
                 .frame(width: 44, height: 44)
@@ -447,24 +592,58 @@ private struct CameraScreen: View {
 
     private var shutter: some View {
         Button {
-            busy = true
-            status = ""
-            let alsoSave = oz.enabled
-            camera.capture(rotation: rotation, aspect: aspect) { result, photo in
-                Task { @MainActor in
-                    status = result
-                    busy = false
-                    if alsoSave, let photo, oz.enabled, oz.connected {
-                        do { try await oz.upload(photo.bytes); status = "Saved to Apple Photos and OZ Photos" }
-                        catch { status = "Saved to Apple Photos. OZ Photos copy failed." }
+            if countdown > 0 { cancelCountdown(); return }
+            guard timerSeconds > 0 else { takePhoto(); return }
+            countdown = timerSeconds
+            countdownTask = Task { @MainActor in
+                while countdown > 0 {
+                    do { try await Task.sleep(for: .seconds(1)) }
+                    catch { return }
+                    guard !Task.isCancelled, phase == .active else { return }
+                    countdown -= 1
+                }
+                countdownTask = nil
+                takePhoto()
+            }
+        } label: {
+            ZStack {
+                Circle().fill(.white)
+                if countdown > 0 { Image(systemName: "xmark").font(.title2.bold()).foregroundStyle(.black) }
+            }
+            .frame(width: 58, height: 58)
+            .padding(4).overlay(Circle().stroke(.white, lineWidth: 2))
+            .shadow(color: .black.opacity(0.65), radius: 4)
+        }.accessibilityLabel(countdown > 0 ? "Cancel timer" : "Take photo").disabled(!ready || busy)
+    }
+
+    private func cancelCountdown() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        countdown = 0
+    }
+
+    private func takePhoto() {
+        guard ready, !busy, phase == .active else { return }
+        busy = true
+        status = ""
+        shotSequence += 1
+        let shot = shotSequence
+        let alsoSave = oz.enabled
+        camera.capture(rotation: rotation, aspect: aspect, flash: flashAvailable ? flash : .off) { result, photo in
+            Task { @MainActor in
+                status = result
+                busy = false
+                if let photo { lastShot = Self.thumbnail(photo.bytes) }
+                if alsoSave, let photo, oz.enabled, oz.connected {
+                    do {
+                        try await oz.upload(photo.bytes)
+                        if shot == shotSequence { status = "Saved to Apple Photos and OZ Photos" }
+                    } catch {
+                        if shot == shotSequence { status = "Saved to Apple Photos. OZ Photos copy failed." }
                     }
                 }
             }
-        } label: {
-            Circle().fill(.white).frame(width: 58, height: 58)
-                .padding(4).overlay(Circle().stroke(.white, lineWidth: 2))
-                .shadow(color: .black.opacity(0.65), radius: 4)
-        }.accessibilityLabel("Take photo").disabled(!ready || busy)
+        }
     }
 
     private func clearClip() {

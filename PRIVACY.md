@@ -1,0 +1,7 @@
+# OZ Cue Camera — photo and cue data
+
+OZ Cue Camera takes photos using your iPhone camera with your permission. The local camera does not require an OZ account. By default the app saves the image you take to Apple Photos. Selected cue video files are copied into app-local temporary storage for playback on compatible displays (muted); the native camera does not upload those files. The app uses local face detection to help focus on a selected face. It does not identify individuals or transmit face detections.
+
+You can separately connect an OZ Photos account and opt in to also saving captured photos there. Enabling that setting sends the captured image and the information needed to authenticate, validate and store it in your OZ Photos account; it does not replace saving to Apple Photos. Existing cloud copies are managed separately from your local copy. Disconnecting or turning off additional saves stops future requested OZ uploads; it does not delete copies already stored. Your use of the connected OZ service is covered by the [OpZero privacy policy](https://opzero.sh/privacy), including account data, operational logs and data rights. For account or content deletion assistance, contact privacy@opzero.sh. For support, see https://opzero.sh/support.
+
+This app-specific description describes the native app's behavior; cloud-side retention and service processing are as described in the linked OpZero policy. Any App Store privacy answers must reflect the actual release and enabled services.
